@@ -1,212 +1,256 @@
 package ServerFramework;
 
-import java.io.*;
+import java.io.File;
+import java.io.IOException;
+import java.net.SocketException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.List;
 
-/**
- * This class overrides some of the methods defined in the abstract superclass
- * in order to give more functionality to the client.
- */
 public class ChatClient extends AbstractClient {
-    //Instance variables **********************************************
-
-    /**
-     * The interface type variable. It allows the implementation of the display
-     * method in the client.
-     */
-    ChatIF clientUI;
+    private final ChatIF clientUI;
     private String userName;
+
+    public ChatClient(String host, int port, ChatIF clientUI) throws IOException {
+        this(host, port, clientUI, "anonymous");
+    }
+
+    public ChatClient(String host, int port, ChatIF clientUI, String userName)
+            throws IOException {
+        super(host, port);
+        this.clientUI = clientUI;
+        setUserName(userName);
+        login();
+    }
 
     public String getUserName() {
         return userName;
     }
 
     public void setUserName(String userName) {
-        this.userName = userName;
+        this.userName = userName == null || userName.isBlank() ? "anonymous" : userName.strip();
     }
 
-    //Constructors ****************************************************
-    /**
-     * Constructs an instance of the chat client.
-     *
-     * @param host The server to connect to.
-     * @param port The port number to connect on.
-     * @param clientUI The interface type variable.
-     */
-    public ChatClient(String host, int port, ChatIF clientUI)
-            throws IOException {
-        super(host, port); //Call the superclass constructor
-        this.clientUI = clientUI;
+    private void login() throws IOException {
         openConnection();
-    }
-
-    public ChatClient(String host, int port, ChatIF clientUI, String userName)
-            throws IOException {
-        super(host, port); //Call the superclass constructor
-        this.clientUI = clientUI;
-        setUserName(userName);
-        openConnection();
-
-        System.out.println("User Name: " + userName);
-        Envelope env = new Envelope("login", userName, "");
-        sendToServer(env);
-
-    }
-
-    //Instance methods ************************************************
-    /**
-     * This method handles all data that comes in from the server.
-     *
-     * @param msg The message from the server.
-     */
-    public void handleMessageFromServer(Object msg) {
-
-        if (msg instanceof Envelope) {
-            handleEvelopeFromServer(msg);
-        } else {
-            clientUI.display(msg.toString());
-        }
-    }
-
-    public void handleEvelopeFromServer(Object msg) {
-        Envelope env = (Envelope) msg;
-        if (env.getCommand().equals("who")) {
-
-            ArrayList<String> users = (ArrayList<String>) env.getArg2();
-            System.out.println("count:" + users.size());
-            for (int i = 0; i < users.size(); i++) {
-
-                clientUI.display(users.get(i));
-            }
-
-        }
-
-    }
-
-    /**
-     * This method handles all data coming from the UI
-     *
-     * @param message The message from the UI.
-     */
-    public void handleMessageFromClientUI(String message) {
-
-        if (message.charAt(0) == '#') {
-
-            handleClientCommand(message);
-
-        } else {
+        try {
+            sendToServer(new Envelope("login", userName, ""));
+        } catch (IOException failure) {
             try {
-                sendToServer(message);
-            } catch (IOException e) {
-                clientUI.display("Could not send message to server.  Terminating client.......");
-                quit();
+                closeConnection();
+            } catch (IOException closeFailure) {
+                failure.addSuppressed(closeFailure);
             }
+            throw failure;
         }
     }
 
-    /**
-     * This method terminates the client.
-     */
+    public void uploadFile(File file) {
+        try {
+            String filename = file.getName();
+            requireFilename(filename);
+            sendFileRequest(new Envelope("#ftpUpload", filename, Files.readAllBytes(file.toPath())));
+        } catch (IOException failure) {
+            clientUI.display("Upload failed: " + failure.getMessage());
+        }
+    }
+
+    public void requestFiles() {
+        sendFileRequest(new Envelope("#ftplist", ""));
+    }
+
+    public void downloadFile(String filename) {
+        try {
+            requireFilename(filename);
+            sendFileRequest(new Envelope("#ftpget", filename));
+        } catch (IOException failure) {
+            clientUI.display("Download failed: " + failure.getMessage());
+        }
+    }
+
+    private void sendFileRequest(Envelope request) {
+        try {
+            sendToServer(request);
+        } catch (IOException failure) {
+            clientUI.display("Could not send file request: " + failure.getMessage());
+        }
+    }
+
+    @Override
+    public void handleMessageFromServer(Object message) {
+        if (message instanceof Envelope envelope) {
+            handleEvelopeFromServer(envelope);
+        } else if (message != null) {
+            clientUI.display(message.toString());
+        }
+    }
+
+    public void handleEvelopeFromServer(Object message) {
+        Envelope envelope = (Envelope) message;
+        if (envelope.getCommand() == null) {
+            return;
+        }
+
+        Object data = envelope.getArg2();
+        switch (envelope.getCommand()) {
+            case "who" -> {
+                if (data instanceof List<?> users) {
+                    users.forEach(user -> clientUI.display(String.valueOf(user)));
+                }
+            }
+            case "#ftplist" -> displayFileList(data);
+            case "#ftpget" -> saveDownloadedFile(envelope);
+            case "#ftpUpload" -> {
+                clientUI.display(String.valueOf(data));
+                requestFiles();
+            }
+            case "#ftpError" -> clientUI.display("File transfer error: " + data);
+            default -> { }
+        }
+    }
+
+    private void displayFileList(Object data) {
+        if (!(data instanceof List<?> items)) {
+            clientUI.display("The server sent an invalid file list.");
+            return;
+        }
+        ArrayList<String> filenames = new ArrayList<>();
+        for (Object item : items) {
+            if (!(item instanceof String filename)) {
+                clientUI.display("The server sent an invalid file list.");
+                return;
+            }
+            filenames.add(filename);
+        }
+        clientUI.displayFiles(filenames);
+        if (filenames.isEmpty()) {
+            clientUI.display("The server has no files.");
+        }
+    }
+
+    private void saveDownloadedFile(Envelope envelope) {
+        String filename = envelope.getArg1();
+        try {
+            requireFilename(filename);
+            if (!(envelope.getArg2() instanceof byte[] contents)) {
+                throw new IOException("The server sent invalid file contents.");
+            }
+            Path directory = Files.createDirectories(Path.of("downloads"));
+            Path target = directory.resolve(filename);
+            Path pending = Files.createTempFile(directory, ".download-", ".tmp");
+            try {
+                Files.write(pending, contents);
+                Files.move(pending, target, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(pending);
+            }
+            clientUI.display("Downloaded: " + target.toAbsolutePath().normalize());
+        } catch (IOException | IllegalArgumentException failure) {
+            clientUI.display("Download failed: " + failure.getMessage());
+        }
+    }
+
+    private static void requireFilename(String filename) throws IOException {
+        if (filename == null || filename.isBlank() || filename.equals(".")
+                || filename.equals("..") || filename.contains("/") || filename.contains("\\")
+                || filename.contains(":") || filename.indexOf(0) >= 0
+                || filename.endsWith(".") || filename.endsWith(" ")) {
+            throw new IOException("Enter a valid filename.");
+        }
+    }
+
+    public void handleMessageFromClientUI(String message) {
+        if (message == null || message.isBlank()) {
+            return;
+        }
+        if (message.startsWith("#")) {
+            handleClientCommand(message);
+            return;
+        }
+        try {
+            sendToServer(message);
+        } catch (IOException failure) {
+            clientUI.display("Could not send message: " + failure.getMessage());
+        }
+    }
+
+    public void handleClientCommand(String message) {
+        String[] parts = message.strip().split("\\s+", 2);
+        String argument = parts.length == 2 ? parts[1] : "";
+        try {
+            switch (parts[0]) {
+                case "#quit" -> quit();
+                case "#logoff" -> closeConnection();
+                case "#login" -> {
+                    if (isConnected()) {
+                        clientUI.display("Already connected.");
+                    } else {
+                        login();
+                    }
+                }
+                case "#setHost" -> {
+                    requireDisconnected();
+                    setHost(requireArgument(argument, "#setHost host"));
+                }
+                case "#setPort" -> {
+                    requireDisconnected();
+                    int port = Integer.parseInt(argument);
+                    if (port < 1 || port > 65535) {
+                        throw new IllegalArgumentException("Port must be between 1 and 65535.");
+                    }
+                    setPort(port);
+                }
+                case "#join", "#yell" -> sendToServer(new Envelope(parts[0].substring(1),
+                        requireArgument(argument, parts[0] + " text"), ""));
+                case "#pm" -> {
+                    String[] pm = argument.split("\\s+", 2);
+                    if (pm.length != 2 || pm[1].isBlank()) {
+                        throw new IllegalArgumentException("Usage: #pm user message");
+                    }
+                    sendToServer(new Envelope("pm", pm[0], pm[1]));
+                }
+                case "#who" -> sendToServer(new Envelope("who", ""));
+                case "#ftpUpload" -> uploadFile(new File(requireArgument(argument, "#ftpUpload path")));
+                case "#ftplist" -> requestFiles();
+                case "#ftpget" -> downloadFile(argument);
+                default -> clientUI.display("Unknown command: " + parts[0]);
+            }
+        } catch (IOException | IllegalArgumentException failure) {
+            clientUI.display(failure.getMessage());
+        }
+    }
+
+    private void requireDisconnected() throws SocketException {
+        if (isConnected()) {
+            throw new SocketException("Disconnect before changing the server address.");
+        }
+    }
+
+    private static String requireArgument(String argument, String usage) {
+        if (argument.isBlank()) {
+            throw new IllegalArgumentException("Usage: " + usage);
+        }
+        return argument;
+    }
+
     public void quit() {
         try {
             closeConnection();
-        } catch (IOException e) {
+        } catch (IOException failure) {
+            clientUI.display("Could not close connection: " + failure.getMessage());
         }
         System.exit(0);
     }
 
+    @Override
     public void connectionClosed() {
-
-        System.out.println("Connection closed");
-
+        clientUI.display("Disconnected.");
     }
 
-    public void handleClientCommand(String message) {
-
-        if (message.equals("#quit")) {
-            clientUI.display("Shutting Down Client");
-            quit();
-
-        } else if (message.equals("#logoff")) {
-            clientUI.display("Disconnecting from server");
-            try {
-                closeConnection();
-            } catch (IOException e) {
-            };
-
-        } else if (message.indexOf("#setHost") > 0) {
-
-            if (isConnected()) {
-                clientUI.display("Cannot change host while connected");
-            } else {
-                setHost(message.substring(8, message.length()));
-            }
-
-        } else if (message.indexOf("#setPort") > 0) {
-
-            if (isConnected()) {
-                clientUI.display("Cannot change port while connected");
-            } else {
-                setPort(Integer.parseInt(message.substring(8, message.length())));
-            }
-
-        } else if (message.equals("#login")) {
-
-            if (isConnected()) {
-                clientUI.display("already connected");
-            } else {
-
-                try {
-
-                    openConnection();
-                } catch (IOException e) {
-                    clientUI.display("failed to connect to server.");
-                }
-            }
-        } else {
-            Envelope env = null;
-
-            if (message.indexOf("#join") == 0) {
-                String command = "join";
-                String arg
-                        = message.substring(message.indexOf(" "), message.length());
-                arg = arg.trim();
-                env = new Envelope(command, arg, "");
-            } else if (message.indexOf("#pm") == 0) {
-                String command = "pm";
-                String args[] = message.split(" ");
-                String arg1 = args[1];
-
-                env = new Envelope();
-                env.setCommand(command);
-                env.setArg1(arg1);
-
-                String arg2 = message.substring(message.indexOf(arg1) + arg1.length(), message.length());
-                env.setArg2(arg2);
-            } else if (message.indexOf("#yell") == 0) {
-                String command = "yell";
-                String arg1 = message.substring(message.indexOf(" "), message.length());
-                arg1 = arg1.trim();
-                env = new Envelope(command, arg1);
-            } else if (message.indexOf("#who") == 0) {
-                env = new Envelope();
-                env.setCommand("who");
-            }
-
-            try {
-                sendToServer(env);
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-        }
-    }
-
-    //Hook method implementations
-    //These hooks are implemented from empty methods in the parent class
     @Override
     protected void connectionException(Exception exception) {
-        System.out.println("The connection to the server has been lost. Please try again");
+        clientUI.connectionLost(this);
     }
-
 }
-//End of ChatClient class
